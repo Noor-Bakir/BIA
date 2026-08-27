@@ -1,164 +1,124 @@
+"""Evaluation and reporting utilities for BIA."""
+from __future__ import annotations
+
 import base64
 import io
+from typing import Iterable
+
 import matplotlib.pyplot as plt
-import seaborn as sns
-import pandas as pd
 import numpy as np
-from scipy.stats import chi2_contingency
-from sklearn.metrics import accuracy_score
+import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    precision_score,
+    recall_score,
+)
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-sns.set_style('whitegrid')
 
-def _convert_numpy_types(obj):
-    """تحويل أنواع NumPy إلى أنواع Python قابلة للتحويل إلى JSON"""
-    if isinstance(obj, (np.integer, np.int32, np.int64)):
-        return int(obj)
-    elif isinstance(obj, (np.floating, np.float32, np.float64)):
-        return float(obj)
-    elif isinstance(obj, np.ndarray):
-        return obj.tolist()
-    elif isinstance(obj, pd.Series):
-        return obj.astype(float).tolist()
-    elif isinstance(obj, dict):
-        return {k: _convert_numpy_types(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [_convert_numpy_types(item) for item in obj]
-    elif pd.isna(obj):
-        return None
-    else:
-        return obj
+def evaluate_selected_features(
+    df,
+    target_name,
+    selected_features,
+    cv=5,
+    random_state=42,
+):
+    """Evaluate a fixed feature subset with leakage-safe preprocessing."""
+    if not selected_features:
+        raise ValueError("No features were selected.")
 
-def _safe_to_int_series(s):
-    try:
-        return s.astype(int)
-    except Exception:
-        return pd.to_numeric(s, errors='coerce').fillna(0).astype(int)
+    X = df[selected_features]
+    y = df[target_name]
+    model = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+        (
+            "classifier",
+            RandomForestClassifier(
+                n_estimators=100,
+                random_state=random_state,
+                n_jobs=-1,
+            ),
+        ),
+    ])
+    splitter = StratifiedKFold(
+        n_splits=cv, shuffle=True, random_state=random_state
+    )
+    scoring = {
+        "accuracy": "accuracy",
+        "precision": "precision_weighted",
+        "recall": "recall_weighted",
+        "f1": "f1_weighted",
+    }
+    scores = cross_validate(
+        model, X, y, cv=splitter, scoring=scoring, n_jobs=1
+    )
+    return {
+        "accuracy": float(np.mean(scores["test_accuracy"])),
+        "precision": float(np.mean(scores["test_precision"])),
+        "recall": float(np.mean(scores["test_recall"])),
+        "f1": float(np.mean(scores["test_f1"])),
+        "n_features": len(selected_features),
+    }
 
-def _compute_chi_pvalues_once(X, y, features):
-    """
-    حساب p-value لتشي-سكوير لكل ميزة في features مرة واحدة فقط.
-    يعيد dict {feature: pvalue or None}
-    """
-    pvals = {}
-    for feat in features:
-        try:
-            # تجزئة إلى 4 فئات متساوية قبل الجداء التبادلي
-            cont = pd.crosstab(pd.qcut(X[feat], q=4, duplicates='drop'), y)
-            chi2, p, dof, ex = chi2_contingency(cont)
-            pvals[feat] = float(p)
-        except Exception:
-            pvals[feat] = None
-    return pvals
 
 def compare_and_stats(df, target_name, methods_results):
-    """
-    يعيد ملخص مقارن لكل طريقة:
-    - fitness_score: final_score أو cv_score أو تقييم بسيط عبر RF
-    - n_features: عدد الميزات المختارة
-    - selected_features: قائمة الميزات
-    - chi_pvalues: p-values لكل ميزة (محسوبة مرة واحدة لكل طريقة)
-    """
-    X = df.drop(columns=[target_name])
-    y = _safe_to_int_series(df[target_name])
     summary = {}
-
-    for res in methods_results:
-        method = res.get('method', 'unknown')
-        sel = res.get('selected_features', []) or []
-
-        # تحديد score بطريقة مرتبة (final_score ثم cv_score ثم تقييم RF)
-        score = None
-        if 'final_score' in res:
-            try:
-                score = float(res['final_score'])
-            except Exception:
-                score = None
-        elif 'cv_score' in res:
-            try:
-                score = float(res['cv_score'])
-            except Exception:
-                score = None
-        else:
-            if sel:
-                try:
-                    m = RandomForestClassifier(n_estimators=100, random_state=42)
-                    m.fit(X[sel], y)
-                    preds = m.predict(X[sel])
-                    score = float(accuracy_score(y, preds))
-                except Exception:
-                    score = None
-            else:
-                score = None
-
-        # حساب chi-square p-values مرة واحدة لكل هذه الطريقة (إذا كانت هناك ميزات محددة)
-        chi_pvalues = _compute_chi_pvalues_once(X, y, sel) if sel else {}
-
-        # إضافة الملخص
+    for result in methods_results:
+        method = result.get("method", "unknown")
+        selected = result.get("selected_features", []) or []
+        score = result.get("cv_score", result.get("final_score"))
         summary[method] = {
-            'method': method,
-            'fitness_score': score,
-            'n_features': len(sel),
-            'selected_features': sel,
-            'chi_pvalues': chi_pvalues
+            "method": method,
+            "fitness_score": float(score) if score is not None else None,
+            "n_features": len(selected),
+            "selected_features": selected,
         }
+    return summary
 
-    return _convert_numpy_types(summary)
 
 def plot_results_base64(df, target_name, methods_results):
-    """
-    يرسم:
-    - comparison_bar: شريطي يقارن fitness لكل طريقة
-    - ga_history: إذا وُجد history لطريقة 'genetic'، يرسم تطور اللياقة
-    يعيد قاموس به الصور base64
-    """
     summary = compare_and_stats(df, target_name, methods_results)
-    names = []
-    scores = []
-    for k, v in summary.items():
-        names.append(k)
-        scores.append(v['fitness_score'] if v['fitness_score'] is not None else 0.0)
+    names = list(summary)
+    scores = [
+        summary[name]["fitness_score"] or 0.0
+        for name in names
+    ]
 
-    results = {}
-
-    # رسم شريطي للمقارنة
-    plt.figure(figsize=(7,4))
-    ax = sns.barplot(x=names, y=scores, palette='crest')
+    output = {}
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.bar(names, scores)
     ax.set_ylim(0, 1.05)
-    ax.set_ylabel('Fitness Score')
-    ax.set_xlabel('Method')
-    plt.xticks(rotation=15)
-    plt.tight_layout()
+    ax.set_ylabel("CV score")
+    ax.set_xlabel("Method")
+    ax.tick_params(axis="x", rotation=20)
+    fig.tight_layout()
     buf = io.BytesIO()
-    plt.savefig(buf, format='png', dpi=120)
-    plt.close()
+    fig.savefig(buf, format="png", dpi=140)
+    plt.close(fig)
     buf.seek(0)
-    results['comparison_bar'] = base64.b64encode(buf.read()).decode('utf-8')
+    output["comparison_bar"] = base64.b64encode(buf.read()).decode()
 
-    # رسم تطور اللياقة للـ GA إذا توفر history (نأخذ أول نتيجة method=='genetic')
-    for res in methods_results:
-        if res.get('method') == 'genetic' and res.get('history'):
-            history = res['history']
-            try:
-                gens = [h['generation'] for h in history]
-                fits = [h['best_fitness'] for h in history]
-                plt.figure(figsize=(7,3))
-                plt.plot(gens, fits, marker='o', linestyle='-', color='#2b8cbe')
-                plt.fill_between(gens, fits, alpha=0.1, color='#2b8cbe')
-                plt.title('Fitness Evolution Over Generations')
-                plt.xlabel('Generation')
-                plt.ylabel('Fitness Value')
-                ymin = min(fits) - 0.05 if fits else 0
-                ymax = max(fits) + 0.05 if fits else 1
-                plt.ylim(max(0, ymin), min(1.05, ymax))
-                plt.tight_layout()
-                buf2 = io.BytesIO()
-                plt.savefig(buf2, format='png', dpi=120)
-                plt.close()
-                buf2.seek(0)
-                results['ga_history'] = base64.b64encode(buf2.read()).decode('utf-8')
-            except Exception:
-                results['ga_history'] = None
+    for result in methods_results:
+        if result.get("method") == "genetic" and result.get("history"):
+            history = result["history"]
+            x = [item["generation"] for item in history]
+            y = [item["best_fitness"] for item in history]
+            fig, ax = plt.subplots(figsize=(8, 4))
+            ax.plot(x, y, marker="o")
+            ax.set_xlabel("Generation")
+            ax.set_ylabel("Best fitness")
+            ax.set_title("GA fitness evolution")
+            fig.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=140)
+            plt.close(fig)
+            buf.seek(0)
+            output["ga_history"] = base64.b64encode(buf.read()).decode()
             break
-
-    return results
+    return output

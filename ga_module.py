@@ -1,161 +1,224 @@
+"""Leakage-aware genetic feature selection for BIA."""
+from __future__ import annotations
+
 import random
+from dataclasses import dataclass
+from typing import Callable
+
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import cross_val_score
-import gc 
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-def individual(n_features, p_select=0.2):
 
-    return [1 if random.random() < p_select else 0 for _ in range(n_features)]
+@dataclass(frozen=True)
+class GAConfig:
+    pop_size: int = 30
+    generations: int = 20
+    crossover_rate: float = 0.8
+    mutation_rate: float = 0.02
+    selection_pressure: int = 3
+    feature_penalty: float = 0.01
+    cv_folds: int = 5
+    random_state: int = 42
+    patience: int = 5
 
-def fitness(chromosome, X, y):
 
-    mask = np.array(chromosome, dtype=bool)
-    if mask.sum() == 0:
-        return 0.0  
-    
-    X_sub = X.iloc[:, mask]
-    
-    model = RandomForestClassifier(
-        n_estimators=20, 
-        max_depth=5,     
-        random_state=42
+def _rngs(seed: int):
+    return random.Random(seed), np.random.default_rng(seed)
+
+
+def make_individual(n_features: int, rng: random.Random, p_select: float = 0.25) -> list[int]:
+    chromosome = [1 if rng.random() < p_select else 0 for _ in range(n_features)]
+    if not any(chromosome):
+        chromosome[rng.randrange(n_features)] = 1
+    return chromosome
+
+
+def _fitness(
+    chromosome: list[int],
+    X: pd.DataFrame,
+    y: pd.Series,
+    config: GAConfig,
+    *,
+    cache: dict[tuple[int, ...], float],
+) -> float:
+    key = tuple(chromosome)
+    if key in cache:
+        return cache[key]
+
+    mask = np.asarray(chromosome, dtype=bool)
+    if not mask.any():
+        return -1.0
+
+    model = Pipeline(
+        [
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            (
+                "classifier",
+                RandomForestClassifier(
+                    n_estimators=100,
+                    max_depth=None,
+                    random_state=config.random_state,
+                    n_jobs=-1,
+                ),
+            ),
+        ]
+    )
+    cv = StratifiedKFold(
+        n_splits=config.cv_folds,
+        shuffle=True,
+        random_state=config.random_state,
     )
     try:
-        score = float(np.mean(cross_val_score(model, X_sub, y, cv=3, scoring='accuracy')))
+        score = float(np.mean(cross_val_score(
+            model,
+            X.loc[:, mask],
+            y,
+            cv=cv,
+            scoring="accuracy",
+            n_jobs=1,
+        )))
     except Exception:
-        return 0.0
-    
-    penalty = 0.005 * (mask.sum() / X.shape[1])
-    return score - penalty
+        score = 0.0
 
-def tournament_selection(pop, fitnesses, k=2):  
+    fraction_selected = float(mask.sum() / len(mask))
+    value = score - config.feature_penalty * fraction_selected
+    cache[key] = value
+    return value
 
-    selected_idx = random.sample(range(len(pop)), k)
-    best = max(selected_idx, key=lambda i: fitnesses[i])
-    return pop[best]
 
-def single_point_crossover(a, b):
-    n = len(a)
-    if n < 2:
+def _tournament(population, fitnesses, rng: random.Random, k: int):
+    indices = rng.sample(range(len(population)), min(k, len(population)))
+    best = max(indices, key=lambda i: fitnesses[i])
+    return population[best][:]
+
+
+def _crossover(a, b, rng: random.Random):
+    if len(a) < 2:
         return a[:], b[:]
-    pt = random.randint(1, n-1)
-    child1 = a[:pt] + b[pt:]
-    child2 = b[:pt] + a[pt:]
-    return child1, child2
-
-def mutate(chrom, rate=0.01):
-
-    return [1 - g if random.random() < rate else g for g in chrom]
-
-def _chromosome_to_string(chrom):
-
-    return ''.join(str(int(bit)) for bit in chrom)
-
-def run_genetic_algorithm(df, target_name, pop_size=15, generations=10, crossover_rate=0.8, mutation_rate=0.02, verbose=True):
-    
-
-    gc.collect()
-    
-  
-    if target_name not in df.columns:
-        target_name = df.columns[-1]
-
-    X = df.drop(columns=[target_name])
-    y = df[target_name]
-    
-  
-    if X.shape[1] > 20:
-        X = X.iloc[:, :20]  
-    
-  
-    try:
-        y = y.astype(int)
-    except Exception:
-        y = pd.to_numeric(y, errors='coerce').fillna(0).astype(int)
-
-    n_features = X.shape[1]
+    point = rng.randint(1, len(a) - 1)
+    return a[:point] + b[point:], b[:point] + a[point:]
 
 
-    pop = [individual(n_features, p_select=0.3) for _ in range(pop_size)]
+def _mutate(chromosome, rate, rng: random.Random):
+    child = [1 - bit if rng.random() < rate else bit for bit in chromosome]
+    if not any(child):
+        child[rng.randrange(len(child))] = 1
+    return child
+
+
+def run_genetic_algorithm(
+    df: pd.DataFrame,
+    target_name: str,
+    config: GAConfig | None = None,
+    verbose: bool = False,
+):
+    config = config or GAConfig()
+    if config.pop_size < 4:
+        raise ValueError("pop_size must be >= 4.")
+    if config.generations < 1:
+        raise ValueError("generations must be >= 1.")
+    if not 0 <= config.crossover_rate <= 1:
+        raise ValueError("crossover_rate must be between 0 and 1.")
+    if not 0 <= config.mutation_rate <= 1:
+        raise ValueError("mutation_rate must be between 0 and 1.")
+    if config.cv_folds < 2:
+        raise ValueError("cv_folds must be >= 2.")
+
+    X = df.drop(columns=[target_name]).copy()
+    y = df[target_name].copy()
+    if not pd.api.types.is_numeric_dtype(y):
+        y = pd.Series(pd.Categorical(y).codes, index=y.index)
+
+    rng, _ = _rngs(config.random_state)
+    population = [
+        make_individual(X.shape[1], rng)
+        for _ in range(config.pop_size)
+    ]
+    fitness_cache: dict[tuple[int, ...], float] = {}
+
     best_solution = None
-    best_fitness = -1.0
-    history = [] 
+    best_fitness = -np.inf
+    history = []
+    stagnant = 0
 
-    if verbose:
-        print(f"[GA] بدء التشغيل: المجتمع={pop_size}, الأجيال={generations}, الميزات={n_features}")
+    for generation in range(config.generations):
+        fitnesses = [
+            _fitness(ind, X, y, config, cache=fitness_cache)
+            for ind in population
+        ]
+        best_idx = int(np.argmax(fitnesses))
+        generation_best = float(fitnesses[best_idx])
+        generation_solution = population[best_idx][:]
 
-    for gen in range(generations):
-        if gen % 2 == 0:
-            gc.collect()
-            
-        fitnesses = [fitness(ind, X, y) for ind in pop]
+        if generation_best > best_fitness + 1e-12:
+            best_fitness = generation_best
+            best_solution = generation_solution
+            stagnant = 0
+        else:
+            stagnant += 1
 
-        gen_best_idx = int(np.argmax(fitnesses))
-        gen_best_f = float(fitnesses[gen_best_idx])
-        gen_best = pop[gen_best_idx]
-        gen_selected_count = int(sum(gen_best))
-
-       
-        history.append({
-            'generation': gen, 
-            'best_fitness': gen_best_f, 
-            'selected_count': gen_selected_count
-        })
-
-        
-        if gen_best_f > best_fitness:
-            best_fitness = gen_best_f
-            best_solution = gen_best.copy()
+        history.append(
+            {
+                "generation": generation + 1,
+                "best_fitness": generation_best,
+                "selected_count": int(sum(generation_solution)),
+                "evaluated_solutions": len(fitness_cache),
+            }
+        )
 
         if verbose:
-            best_str = _chromosome_to_string(gen_best)
-            print(f"[GA] الجيل {gen:03d} | اللياقة={gen_best_f:.4f} | المختارة={gen_selected_count}")
+            print(
+                f"[GA] generation={generation + 1} "
+                f"fitness={generation_best:.4f} "
+                f"features={sum(generation_solution)}"
+            )
 
-      
-        new_pop = []
-        while len(new_pop) < pop_size:
-            
-            p1 = tournament_selection(pop, fitnesses)
-            p2 = tournament_selection(pop, fitnesses)
-            
-            
-            if random.random() < crossover_rate:
-                c1, c2 = single_point_crossover(p1, p2)
+        if stagnant >= config.patience:
+            break
+
+        new_population = []
+        while len(new_population) < config.pop_size:
+            p1 = _tournament(
+                population, fitnesses, rng, config.selection_pressure
+            )
+            p2 = _tournament(
+                population, fitnesses, rng, config.selection_pressure)
+
+            if rng.random() < config.crossover_rate:
+                c1, c2 = _crossover(p1, p2, rng)
             else:
-                c1, c2 = p1[:], p2[:]
-            
-            
-            c1 = mutate(c1, mutation_rate)
-            c2 = mutate(c2, mutation_rate)
-            
-            new_pop.extend([c1, c2])
-        
-        pop = new_pop[:pop_size]
+                c1, c2 = p1, p2
 
-    if best_solution is None:
-        best_solution = pop[0]
+            new_population.extend(
+                [
+                    _mutate(c1, config.mutation_rate, rng),
+                    _mutate(c2, config.mutation_rate, rng),
+                ]
+            )
 
-    final_score = float(fitness(best_solution, X, y))
-    best_selected_count = int(sum(best_solution))
-    best_chromosome_str = _chromosome_to_string(best_solution)
-    selected_features = [X.columns[i] for i, bit in enumerate(best_solution) if bit]
+        population = new_population[:config.pop_size]
 
-    if verbose:
-        print("--------------------------------------------------")
-        print(f"[GA] الانتهاء. أفضل لياقة نهائية = {final_score:.6f}")
-        print(f"[GA] عدد الميزات المختارة = {best_selected_count}")
-        print("--------------------------------------------------")
-
-    gc.collect()
+    assert best_solution is not None
+    selected_features = [
+        X.columns[i]
+        for i, bit in enumerate(best_solution)
+        if bit
+    ]
 
     return {
-        'method': 'genetic',
-        'selected_features': selected_features,
-        'final_score': final_score,
-        'history': history,
-        'best_chromosome': best_solution,
-        'best_chromosome_str': best_chromosome_str,
-        'best_selected_count': best_selected_count
+        "method": "genetic",
+        "selected_features": selected_features,
+        "final_score": float(best_fitness),
+        "history": history,
+        "best_chromosome": best_solution,
+        "best_chromosome_str": "".join(map(str, best_solution)),
+        "best_selected_count": int(sum(best_solution)),
+        "config": config.__dict__,
+        "cache_size": len(fitness_cache),
     }
